@@ -17,9 +17,12 @@ void shared_state::
 void shared_state::
     disconnect(const std::string &connection_id)
 {
-    if (connection_id != "")
+    auto it = sessions_.find(connection_id);
+    if (it != sessions_.end())
     {
-        sessions_.erase(connection_id);
+        websocket_session *session = it->second;
+        sessions_.erase(it);
+        delete session;
         beast::flat_buffer buff;
         std::string myString = "a client disconnected :" + connection_id;
         beast::ostream(buff) << myString;

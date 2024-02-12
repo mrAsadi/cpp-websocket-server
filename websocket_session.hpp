@@ -25,9 +25,12 @@ class websocket_session : public std::enable_shared_from_this<websocket_session>
     std::shared_ptr<shared_state> state_;
 
     void
-    fail(beast::error_code ec, char const* what)
+    fail(beast::error_code ec, char const *what)
     {
-        if(ec == net::ssl::error::stream_truncated)
+        if (ec == net::ssl::error::stream_truncated)
+            return;
+
+        if (ec == net::error::operation_aborted || ec == websocket::error::closed)
             return;
 
         std::cerr << what << "  | websocket_session | : " << ec.message() << "\n";
@@ -38,6 +41,12 @@ public:
     websocket_session(beast::ssl_stream<beast::tcp_stream> &&stream, std::shared_ptr<shared_state> state)
         : ws_(std::move(stream)), state_(std::move(state))
     {
+    }
+
+    ~websocket_session()
+    {
+        // Remove this session from the list of active sessions
+        state_->disconnect(connection_id);
     }
 
     std::string generate_random_string(int length)
@@ -81,14 +90,6 @@ public:
         return result;
     }
 
-    template <class Body, class Allocator>
-    void
-    run(http::request<Body, http::basic_fields<Allocator>> req)
-    {
-        // Accept the WebSocket upgrade request
-        do_accept(std::move(req));
-    }
-
     void send(std::shared_ptr<std::string const> const &ss)
     {
         // Always add to queue
@@ -106,6 +107,14 @@ public:
             {
                 sp->on_write(ec, bytes);
             });
+    }
+
+    template <class Body, class Allocator>
+    void
+    run(http::request<Body, http::basic_fields<Allocator>> req)
+    {
+        // Accept the WebSocket upgrade request
+        do_accept(std::move(req));
     }
 
     template <class Body, class Allocator>
@@ -152,9 +161,11 @@ public:
     {
         ws_.async_read(
             buffer_,
-            beast::bind_front_handler(
-                &websocket_session::on_read,
-                shared_from_this()));
+            [sp = shared_from_this()](
+                beast::error_code ec, std::size_t bytes)
+            {
+                sp->on_read(ec, bytes);
+            });
     }
 
     void
@@ -170,13 +181,20 @@ public:
         if (ec)
             fail(ec, "read");
 
-        // Echo the message
-        ws_.text(ws_.got_text());
-        ws_.async_write(
-            buffer_.data(),
-            beast::bind_front_handler(
-                &websocket_session::on_write,
-                shared_from_this()));
+        // Send to all connections
+        state_->broadcast(beast::buffers_to_string(buffer_.data()));
+
+        // Clear the buffer
+        buffer_.consume(buffer_.size());
+
+        // Read another message
+        ws_.async_read(
+            buffer_,
+            [sp = shared_from_this()](
+                beast::error_code ec, std::size_t bytes)
+            {
+                sp->on_read(ec, bytes);
+            });
     }
 
     void
@@ -184,16 +202,22 @@ public:
         beast::error_code ec,
         std::size_t bytes_transferred)
     {
-        boost::ignore_unused(bytes_transferred);
-
+        // Handle the error, if any
         if (ec)
             return fail(ec, "write");
 
-        // Clear the buffer
-        buffer_.consume(buffer_.size());
+        // Remove the string from the queue
+        queue_.erase(queue_.begin());
 
-        // Do another read
-        do_read();
+        // Send the next message if any
+        if (!queue_.empty())
+            ws_.async_write(
+                net::buffer(*queue_.front()),
+                [sp = shared_from_this()](
+                    beast::error_code ec, std::size_t bytes)
+                {
+                    sp->on_write(ec, bytes);
+                });
     }
 };
 
