@@ -75,7 +75,10 @@ if (OPENSSL_FOUND)
         ${BOOST_BEAST_FILES}
         ${PROJECT_SOURCE_DIR}/common/server_certificate.hpp
         Jamfile
+        shared_state.cpp
+        shared_state.hpp
         listener.hpp
+        websocket_session.hpp
         main.cpp
     )
 

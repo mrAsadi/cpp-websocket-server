@@ -1,3 +1,8 @@
+#ifndef IR_WEBSOCKET_CERT
+#define IR_WEBSOCKET_CERT
+
+#pragma once
+
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <iostream>
@@ -61,3 +66,5 @@ void setup_ssl_context(boost::asio::ssl::context &ctx)
             return "test";
         });
 }
+
+#endif

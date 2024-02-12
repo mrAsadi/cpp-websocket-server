@@ -1,30 +1,43 @@
 
+#ifndef IR_WEBSOCKET_LISTENER
+#define IR_WEBSOCKET_LISTENER
+
+#pragma once
+
 #include "base.hpp"
 #include "https_session.hpp"
 
+class shared_state;
+
 class listener : public std::enable_shared_from_this<listener>
 {
-    net::io_context& ioc_;
-    ssl::context& ctx_;
+    net::io_context &ioc_;
+    ssl::context &ctx_;
     tcp::acceptor acceptor_;
-    std::shared_ptr<std::string const> doc_root_;
+    std::shared_ptr<shared_state> state_;
+
+    void
+    fail(beast::error_code ec, char const *what)
+    {
+        if (ec == net::ssl::error::stream_truncated)
+            return;
+
+        std::cerr << what << " | listener | : " << ec.message() << "\n";
+    }
 
 public:
     listener(
-        net::io_context& ioc,
-        ssl::context& ctx,
+        net::io_context &ioc,
+        ssl::context &ctx,
         tcp::endpoint endpoint,
-        std::shared_ptr<std::string const> const& doc_root)
-        : ioc_(ioc)
-        , ctx_(ctx)
-        , acceptor_(ioc)
-        , doc_root_(doc_root)
+        std::shared_ptr<shared_state> const &state)
+        : ioc_(ioc), ctx_(ctx), acceptor_(ioc), state_(state)
     {
         beast::error_code ec;
 
         // Open the acceptor
         acceptor_.open(endpoint.protocol(), ec);
-        if(ec)
+        if (ec)
         {
             fail(ec, "open");
             return;
@@ -32,7 +45,7 @@ public:
 
         // Allow address reuse
         acceptor_.set_option(net::socket_base::reuse_address(true), ec);
-        if(ec)
+        if (ec)
         {
             fail(ec, "set_option");
             return;
@@ -40,7 +53,7 @@ public:
 
         // Bind to the server address
         acceptor_.bind(endpoint, ec);
-        if(ec)
+        if (ec)
         {
             fail(ec, "bind");
             return;
@@ -49,7 +62,7 @@ public:
         // Start listening for connections
         acceptor_.listen(
             net::socket_base::max_listen_connections, ec);
-        if(ec)
+        if (ec)
         {
             fail(ec, "listen");
             return;
@@ -78,7 +91,7 @@ private:
     void
     on_accept(beast::error_code ec, tcp::socket socket)
     {
-        if(ec)
+        if (ec)
         {
             fail(ec, "accept");
             return; // To avoid infinite loop
@@ -89,10 +102,13 @@ private:
             std::make_shared<https_session>(
                 std::move(socket),
                 ctx_,
-                doc_root_)->run();
+                state_)
+                ->run();
         }
 
         // Accept another connection
         do_accept();
     }
 };
+
+#endif
