@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <boost/smart_ptr.hpp>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -14,6 +15,7 @@ class websocket_session;
 class shared_state
 {
     std::string doc_root_;
+    std::mutex mutex_;
     std::unordered_map<std::string, websocket_session *> sessions_;
 
 public:
@@ -25,10 +27,10 @@ public:
         return doc_root_;
     }
 
-    void connect(const std::string &connection_id,websocket_session* session);
-    void disconnect(const std::string &connection_id);
-    void send(const std::string &connection_id,const std::string &message);
-    void broadcast(const std::string &message);
+    void connect(websocket_session* session);
+    void disconnect(websocket_session* session);
+    void send_message(websocket_session* session,std::string message);
+    void broadcast(std::string message);
     websocket_session* get(const std::string &connection_id);
 };
 

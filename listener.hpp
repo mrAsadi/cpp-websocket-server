@@ -6,15 +6,16 @@
 
 #include "base.hpp"
 #include "https_session.hpp"
+#include <boost/smart_ptr.hpp>
 
 class shared_state;
 
-class listener : public std::enable_shared_from_this<listener>
+class listener : public boost::enable_shared_from_this<listener>
 {
     net::io_context &ioc_;
     ssl::context &ctx_;
     tcp::acceptor acceptor_;
-    std::shared_ptr<shared_state> state_;
+    boost::shared_ptr<shared_state> state_;
 
     void
     fail(beast::error_code ec, char const *what)
@@ -30,7 +31,7 @@ public:
         net::io_context &ioc,
         ssl::context &ctx,
         tcp::endpoint endpoint,
-        std::shared_ptr<shared_state> const &state)
+        boost::shared_ptr<shared_state> const &state)
         : ioc_(ioc), ctx_(ctx), acceptor_(ioc), state_(state)
     {
         beast::error_code ec;
@@ -99,7 +100,7 @@ private:
         else
         {
             // Create the session and run it
-            std::make_shared<https_session>(
+            boost::make_shared<https_session>(
                 std::move(socket),
                 ctx_,
                 state_)

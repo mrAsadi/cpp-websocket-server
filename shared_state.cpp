@@ -8,51 +8,46 @@ shared_state::
 }
 
 void shared_state::
-    connect(const std::string &connection_id, websocket_session *session)
+    connect(websocket_session *session)
 {
-    sessions_[connection_id] = session;
-    send(connection_id, "you connected as :" + connection_id);
+
+    sessions_[session->connection_id] = session;
+    send_message(session, "you connected as :" + session->connection_id);
 }
 
 void shared_state::
-    disconnect(const std::string &connection_id)
+    disconnect(websocket_session *session)
 {
-    auto it = sessions_.find(connection_id);
-    if (it != sessions_.end())
+
+    auto const _session = get(session->connection_id);
+    if (_session != nullptr)
     {
-        websocket_session *session = it->second;
-        sessions_.erase(it);
-        delete session;
-        beast::flat_buffer buff;
-        std::string myString = "a client disconnected :" + connection_id;
-        beast::ostream(buff) << myString;
-        broadcast(beast::buffers_to_string(buff.data()));
+        sessions_.erase(session->connection_id);
+        broadcast("a client disconnected :" + session->connection_id);
     }
 }
 
 void shared_state::
-    send(const std::string &connection_id, const std::string &message)
+    send_message(websocket_session *session, std::string message)
 {
-    auto const session = get(connection_id);
-    if (session != nullptr)
-    {
-        auto const ss = std::make_shared<std::string const>(std::move(message));
-        session->send(ss);
-    }
+    auto const ss = boost::make_shared<std::string const>(std::move(message));
+    session->send(ss);
 }
 
 void shared_state::
-    broadcast(const std::string &message)
+    broadcast(std::string message)
 {
-    for (const auto &entry : sessions_)
+    auto const ss = boost::make_shared<std::string const>(std::move(message));
+    std::vector<boost::weak_ptr<websocket_session>> v;
     {
-        websocket_session *session = entry.second;
-        if (session != nullptr)
-        {
-            auto const ss = std::make_shared<std::string const>(std::move(message));
-            session->send(ss);
-        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        v.reserve(sessions_.size());
+        for (const auto &p : sessions_)
+            v.emplace_back(p.second->weak_from_this());
     }
+    for (auto const &wp : v)
+        if (auto sp = wp.lock())
+            sp->send(ss);
 }
 
 websocket_session *shared_state::

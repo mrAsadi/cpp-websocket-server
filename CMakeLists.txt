@@ -63,7 +63,15 @@ add_library (
 
 set_property(TARGET lib-beast PROPERTY FOLDER "static-libs")
 
-target_link_libraries(lib-beast lib-asio jwt-cpp)
+add_library (
+    lib-smart-ptr STATIC
+    lib/lib_smart_ptr.cpp
+)
+
+set_property(TARGET lib-smart-ptr PROPERTY FOLDER "static-libs")
+
+
+target_link_libraries(lib-beast lib-asio lib-asio-ssl lib-smart-ptr jwt-cpp)
 
 if (OPENSSL_FOUND)
     source_group(include/boost/beast beast)
@@ -75,10 +83,13 @@ if (OPENSSL_FOUND)
         ${BOOST_BEAST_FILES}
         ${PROJECT_SOURCE_DIR}/common/server_certificate.hpp
         Jamfile
-        shared_state.cpp
-        shared_state.hpp
-        listener.hpp
         websocket_session.hpp
+        websocket_session.cpp
+        https_session.hpp
+        https_session.cpp
+        shared_state.hpp
+        shared_state.cpp
+        listener.hpp
         main.cpp
     )
 

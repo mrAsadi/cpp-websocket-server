@@ -1,4 +1,5 @@
 #include "common/server_certificate.hpp"
+#include <boost/smart_ptr.hpp>
 #include "listener.hpp"
 #include "shared_state.hpp"
 #include <thread>
@@ -30,11 +31,11 @@ int main(int argc, char* argv[])
     setup_ssl_context(ctx);
 
     // Create and launch a listening port
-    std::make_shared<listener>(
+    boost::make_shared<listener>(
         ioc,
         ctx,
         tcp::endpoint{address, port},
-        std::make_shared<shared_state>(doc_root))->run();
+        boost::make_shared<shared_state>(doc_root))->run();
 
     // Run the I/O service on the requested number of threads
     std::vector<std::thread> v;
