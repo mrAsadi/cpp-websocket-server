@@ -1,30 +1,143 @@
 #include "websocket_session.hpp"
 
-void websocket_session::fail(beast::error_code ec, char const *what)
-{
-    if (ec == net::ssl::error::stream_truncated)
-        return;
-
-    if (ec == net::error::operation_aborted || ec == websocket::error::closed)
-        return;
-
-    std::cerr << what << "  | websocket_session | : " << ec.message() << "\n";
-}
-
 websocket_session::
-    websocket_session(beast::ssl_stream<beast::tcp_stream> &&stream, boost::shared_ptr<shared_state> state)
+    websocket_session(
+        beast::ssl_stream<beast::tcp_stream> &&stream,
+        boost::shared_ptr<shared_state> const &state)
     : ws_(std::move(stream)), state_(state)
 {
 }
-
 websocket_session::
     ~websocket_session()
 {
     // Remove this session from the list of active sessions
-    state_->disconnect(this);
+    std::cout << "disconnect:" << connection_id << std::endl;
+    state_->disconnect(connection_id);
 }
 
-std::string websocket_session::generate_random_string(int length)
+void websocket_session::
+    fail(beast::error_code ec, char const *what)
+{
+    // Don't report these
+    if (ec == net::error::operation_aborted ||
+        ec == websocket::error::closed)
+        return;
+
+    std::cerr << what << ": " << ec.message() << "\n";
+}
+
+void websocket_session::
+    on_accept(beast::error_code ec)
+{
+    // Handle the error, if any
+    if (ec)
+        return fail(ec, "accept");
+
+    connection_id = generate_random_string(16);
+    state_->connect(connection_id, this);
+
+    // Read a message
+    ws_.async_read(
+        buffer_,
+        [sp = shared_from_this()](
+            beast::error_code ec, std::size_t bytes)
+        {
+            sp->on_read(ec, bytes);
+        });
+}
+
+void websocket_session::
+    on_close(beast::error_code ec)
+{
+    if (ec)
+        fail(ec, "close");
+
+    auto self = shared_from_this();
+    self.reset();
+}
+
+void websocket_session::
+    on_read(beast::error_code ec, std::size_t)
+{
+    // Handle the error, if any
+    if (ec)
+    {
+        if (ec == websocket::error::closed)
+        {
+            on_close(ec);
+        }
+        else
+        {
+            fail(ec, "read");
+        }
+        return;
+    }
+    // Send to all connections
+    // state_->broadcast(beast::buffers_to_string(buffer_.data()));
+    handleAction(beast::buffers_to_string(buffer_.data()));
+
+    // Clear the buffer
+    buffer_.consume(buffer_.size());
+
+    // Read another message
+    ws_.async_read(
+        buffer_,
+        [sp = shared_from_this()](
+            beast::error_code ec, std::size_t bytes)
+        {
+            sp->on_read(ec, bytes);
+        });
+}
+
+void websocket_session::
+    send(boost::shared_ptr<std::string const> const &ss)
+{
+    std::cout << "before writing" << ss << std::endl;
+    queue_.push_back(ss);
+
+    // Are we already writing?
+    if (queue_.size() > 1)
+        return;
+
+    // We are not currently writing, so send this immediately
+    ws_.async_write(
+        net::buffer(*queue_.front()),
+        [sp = shared_from_this()](
+            beast::error_code ec, std::size_t bytes)
+        {
+            sp->on_write(ec, bytes);
+        });
+    std::cout << "after writing" << ss << std::endl;
+}
+void websocket_session::
+    on_write_401(beast::error_code ec, std::size_t)
+{
+    if (ec)
+        return fail(ec, "write");
+}
+void websocket_session::
+    on_write(beast::error_code ec, std::size_t)
+{
+    // Handle the error, if any
+    if (ec)
+        return fail(ec, "write");
+
+    // Remove the string from the queue
+    queue_.erase(queue_.begin());
+
+    // Send the next message if any
+    if (!queue_.empty())
+        ws_.async_write(
+            net::buffer(*queue_.front()),
+            [sp = shared_from_this()](
+                beast::error_code ec, std::size_t bytes)
+            {
+                sp->on_write(ec, bytes);
+            });
+}
+
+std::string
+websocket_session::generate_random_string(int length)
 {
     const char charset[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     const int charset_size = sizeof(charset) - 1;
@@ -42,7 +155,8 @@ std::string websocket_session::generate_random_string(int length)
     return random_string;
 }
 
-std::string websocket_session::url_decode(const std::string &input)
+std::string
+websocket_session::url_decode(const std::string &input)
 {
     std::string result;
     for (std::size_t i = 0; i < input.size(); ++i)
@@ -65,89 +179,76 @@ std::string websocket_session::url_decode(const std::string &input)
     return result;
 }
 
-void websocket_session::send(boost::shared_ptr<std::string const> const &ss)
+void websocket_session::close_with_401(http::request<http::string_body> &req, const std::string &error_message)
 {
-    // Always add to queue
-    std::cout << "send started:" << ss << std::endl;
-    queue_.push_back(ss);
+    // Close the WebSocket connection
+    ws_.async_close(websocket::close_code::normal,
+                    std::bind(
+                        &websocket_session::on_close,
+                        shared_from_this(),
+                        std::placeholders::_1));
 
-    // Are we already writing?
-    if (queue_.size() > 1)
-        return;
+    // Send an HTTP response with a 401 status code and an error message
+    http::response<http::string_body> res{http::status::unauthorized, req.version()};
+    res.set(http::field::server, "ir-websocket-server");
+    res.set(http::field::content_type, "application/json");
+    res.body() = "Unauthorized: " + error_message;
+    res.prepare_payload();
 
-    ws_.async_write(
-        net::buffer(*queue_.front()),
-        [sp = shared_from_this()](
-            beast::error_code ec, std::size_t bytes)
+    using response_type = typename std::decay<decltype(res)>::type;
+    auto sp = boost::make_shared<response_type>(std::forward<decltype(res)>(res));
+
+    http::async_write(ws_.next_layer(), *sp,
+                      [self = shared_from_this(), sp](
+                          beast::error_code ec, std::size_t bytes)
+                      {
+                          self->on_write_401(ec, bytes);
+                      });
+}
+
+void websocket_session::handleAction(const std::string &buffer)
+{
+    try
+    {
+        json::value jv = json::parse(buffer);
+        std::string action = jv.as_object().at("action").as_string().c_str();
+        if (action == "joinGroup")
         {
-            sp->on_write(ec, bytes);
-        });
-    std::cout << "send end:" << ss << std::endl;
-}
-
-void websocket_session::on_accept(beast::error_code ec)
-{
-    std::cout << "on_accept" << std::endl;
-    
-    if (ec)
-        return fail(ec, "accept");
-
-    connection_id = generate_random_string(16);
-    state_->connect(this);
-
-    do_read();
-}
-
-void websocket_session::do_read()
-{
-    std::cout << "do_read" << std::endl;
-    ws_.async_read(
-        buffer_,
-        [sp = shared_from_this()](
-            beast::error_code ec, std::size_t bytes)
+            std::string groupName = jv.as_object().at("group").as_string().c_str();
+            state_->joinGroup(connection_id, groupName);
+        }
+        else if (action == "leaveGroup")
         {
-            sp->on_read(ec, bytes);
-        });
-}
-
-void websocket_session::on_read(
-    beast::error_code ec,
-    std::size_t bytes_transferred)
-{
-    std::cout << "on_read" << std::endl;
-    boost::ignore_unused(bytes_transferred);
-
-    if (ec == websocket::error::closed)
-        return;
-
-    if (ec)
-        fail(ec, "read");
-    
-    state_->broadcast(beast::buffers_to_string(buffer_.data()));
-
-    buffer_.consume(buffer_.size());
-
-    do_read();
-}
-
-void websocket_session::on_write(
-    beast::error_code ec,
-    std::size_t bytes_transferred)
-{
-    std::cout << "on_write" << std::endl;
-    // Handle the error, if any
-    if (ec)
-        return fail(ec, "write");
-
-    // Remove the string from the queue
-    queue_.erase(queue_.begin());
-
-    if (!queue_.empty())
-        ws_.async_write(
-            net::buffer(*queue_.front()),
-            [sp = shared_from_this()](
-                beast::error_code ec, std::size_t bytes)
+            std::string groupName = jv.as_object().at("group").as_string().c_str();
+            state_->leaveGroup(connection_id, groupName);
+        }
+        else if (action == "sendToGroup")
+        {
+            std::string groupName = jv.as_object().at("group").as_string().c_str();
+            if (jv.as_object().at("message").is_string())
             {
-                sp->on_write(ec, bytes);
-            });
+                std::string message = jv.as_object().at("message").as_string().c_str();
+                state_->sendToGroup(groupName, connection_id, message);
+            }
+            else if (jv.as_object().at("message").is_object())
+            {
+                std::string message = json::serialize(jv.as_object().at("message").as_object());
+                state_->sendToGroup(groupName, connection_id, message);
+            }
+        }
+        else if (action == "sendToConnection")
+        {
+            std::string targetConnectionId = jv.as_object().at("connectionId").as_string().c_str();
+            std::string message = jv.as_object().at("message").as_string().c_str();
+            state_->sendToConnection(connection_id, targetConnectionId, message);
+        }
+        else
+        {
+            std::cerr << "Unknown action: " << action << "\n";
+        }
+    }
+    catch (const std::exception &e)
+    {
+        std::cerr << "JSON parsing error: " << e.what() << "\n";
+    }
 }

@@ -6,7 +6,7 @@ project
     ;
 
 exe ir-websocket-server :
-    main.cpp
+   main.cpp
     :
     <variant>coverage:<build>no
     <variant>ubasan:<build>no

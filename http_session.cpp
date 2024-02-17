@@ -1,15 +1,19 @@
-#include "https_session.hpp"
+#include "http_session.hpp"
 #include "websocket_session.hpp"
+#include "boost/algorithm/string.hpp"
+#include <iostream>
+#include <jwt-cpp/jwt.h>
 
-beast::string_view
-mime_type(beast::string_view path)
+// Return a reasonable mime type based on the extension of a file.
+boost::beast::string_view
+mime_type(boost::beast::string_view path)
 {
-    using beast::iequals;
+    using boost::beast::iequals;
     auto const ext = [&path]
     {
         auto const pos = path.rfind(".");
-        if (pos == beast::string_view::npos)
-            return beast::string_view{};
+        if (pos == boost::beast::string_view::npos)
+            return boost::beast::string_view{};
         return path.substr(pos);
     }();
     if (iequals(ext, ".htm"))
@@ -59,13 +63,13 @@ mime_type(beast::string_view path)
 
 std::string
 path_cat(
-    beast::string_view base,
-    beast::string_view path)
+    boost::beast::string_view base,
+    boost::beast::string_view path)
 {
     if (base.empty())
-        return std::string(path);
-    std::string result(base);
-#ifdef BOOST_MSVC
+        return path;
+    std::string result = base;
+#if BOOST_MSVC
     char constexpr path_separator = '\\';
     if (result.back() == path_separator)
         result.resize(result.size() - 1);
@@ -82,50 +86,176 @@ path_cat(
     return result;
 }
 
+http_session::
+    http_session(
+        tcp::socket &&socket,
+        ssl::context &ctx,
+        boost::shared_ptr<shared_state> const &state)
+    : stream_(std::move(socket), ctx), state_(state)
+{
+}
+
 template <class Body, class Allocator>
 http::message_generator
-handle_request(
-    beast::string_view doc_root,
+http_session::handle_request(
+    boost::beast::string_view doc_root,
     http::request<Body, http::basic_fields<Allocator>> &&req)
 {
-    // Returns a bad request response
+    auto const check_cors =
+        [&req]()
+    {
+        http::response<http::string_body> res{http::status::ok, req.version()};
+        res.set(http::field::server, "ir-websocket-server");
+        res.set(http::field::content_type, "application/json");
+        res.set(http::field::access_control_allow_origin, "*");                         // You might want to restrict this based on your requirements
+        res.set(http::field::access_control_allow_methods, "HEAD, GET, POST, OPTIONS"); // Adjust the allowed methods
+        res.set(http::field::access_control_allow_headers, "Authorization, Content-Type");
+        res.body().clear();
+        return res;
+    };
+
+    auto const unauthorized_response =
+        [&req](boost::beast::string_view why)
+    {
+        http::response<http::string_body> res{http::status::unauthorized, req.version()};
+        res.set(http::field::server, BOOST_BEAST_VERSION_STRING);
+        res.set(http::field::content_type, "text/html");
+        res.keep_alive(req.keep_alive());
+        res.body() = "unauthorized :" + boost::string_view(why).to_string();
+        res.prepare_payload();
+        return res;
+    };
+
     auto const bad_request =
-        [&req](beast::string_view why)
+        [&req](boost::beast::string_view why)
     {
         http::response<http::string_body> res{http::status::bad_request, req.version()};
         res.set(http::field::server, BOOST_BEAST_VERSION_STRING);
         res.set(http::field::content_type, "text/html");
         res.keep_alive(req.keep_alive());
-        res.body() = std::string(why);
+        res.body() = "bad request :" + boost::string_view(why).to_string();
         res.prepare_payload();
         return res;
     };
 
     // Returns a not found response
     auto const not_found =
-        [&req](beast::string_view target)
+        [&req](boost::beast::string_view target)
     {
         http::response<http::string_body> res{http::status::not_found, req.version()};
         res.set(http::field::server, BOOST_BEAST_VERSION_STRING);
         res.set(http::field::content_type, "text/html");
         res.keep_alive(req.keep_alive());
-        res.body() = "The resource '" + std::string(target) + "' was not found.";
+        res.body() = "not founded :" + boost::string_view(target).to_string();
         res.prepare_payload();
         return res;
     };
 
     // Returns a server error response
     auto const server_error =
-        [&req](beast::string_view what)
+        [&req](boost::beast::string_view what)
     {
         http::response<http::string_body> res{http::status::internal_server_error, req.version()};
         res.set(http::field::server, BOOST_BEAST_VERSION_STRING);
         res.set(http::field::content_type, "text/html");
         res.keep_alive(req.keep_alive());
-        res.body() = "An error occurred: '" + std::string(what) + "'";
+        res.body() = "server error :" + boost::string_view(what).to_string();
         res.prepare_payload();
         return res;
     };
+    if (req.method() == http::verb::options)
+        check_cors();
+
+    if (req.target() == "/api/ws" &&
+        req.method() == http::verb::get)
+    {
+
+        // json::object claims{
+        //     {"sub", "user123"},
+        //     {"iss", "your_issuer"},
+        //     {"aud", "your_audience"},
+        //     {"exp", std::time(nullptr) + 3600} // Token expiration time
+        // };
+
+        const auto token = jwt::create<jwt::traits::boost_json>()
+                               .set_issuer("auth0")
+                               .set_audience("aud0")
+                               .set_issued_at(std::chrono::system_clock::now())
+                               .set_expires_at(std::chrono::system_clock::now() + std::chrono::seconds{3600})
+                               .sign(jwt::algorithm::hs256{"secret"});
+
+        http::response<http::string_body> res{http::status::ok, req.version()};
+        res.set(http::field::server, BOOST_BEAST_VERSION_STRING);
+        res.set(http::field::content_type, "application/json");
+        res.keep_alive(req.keep_alive());
+        res.body() = boost::json::serialize(token); // Convert the JSON object to a string
+        res.prepare_payload();
+        return res;
+    }
+
+    auto authorizationHeader = req[http::field::authorization];
+    std::string authorizationString(authorizationHeader.data(), authorizationHeader.size());
+    std::vector<std::string> parts;
+    boost::algorithm::split(parts, authorizationString, boost::algorithm::is_any_of(" "));
+    std::string bearerToken;
+    if (parts.size() == 2 && parts[0] == "Bearer")
+    {
+        bearerToken = parts[1];
+    }
+    try
+    {
+        const auto decoded_token = jwt::decode<jwt::traits::boost_json>(bearerToken);
+        const auto verify = jwt::verify<jwt::traits::boost_json>().allow_algorithm(jwt::algorithm::hs256{"secret"}).with_issuer("auth0").with_audience("aud0");
+        verify.verify(decoded_token);
+        std::cout << "authorized!" << '\n';
+    }
+    catch (const std::exception &e)
+    {
+        return unauthorized_response(e.what());
+    }
+
+    if (req.method() == http::verb::post &&
+        req.target() == "/api/permissions")
+    {
+        try
+        {
+            // Parse the JSON body to extract connection ID and permissions
+            boost::json::object jsonBody = boost::json::parse(req.body()).as_object();
+            std::string connectionId = jsonBody.at("connectionId").as_string().c_str();
+            std::string result;
+            // Extract permissions (groups) as an array
+            std::vector<std::string> joinPermissions;
+            for (const auto &perm : jsonBody.at("join").as_array())
+            {
+                joinPermissions.push_back(perm.as_string().c_str());
+            }
+
+            // Grant the specified permissions
+            result = state_->grantJoinPermissions(connectionId, joinPermissions);
+
+            std::vector<std::string> sendPermissions;
+            for (const auto &perm : jsonBody.at("send").as_array())
+            {
+                sendPermissions.push_back(perm.as_string().c_str());
+            }
+
+            // Grant the specified permissions
+            result = result + " , " + state_->grantSendPermissions(connectionId, sendPermissions);
+
+            // Respond with a success message
+            http::response<http::string_body> res{http::status::ok, req.version()};
+            res.set(http::field::server, BOOST_BEAST_VERSION_STRING);
+            res.set(http::field::content_type, "text/plain");
+            res.keep_alive(req.keep_alive());
+            res.body() = result;
+            res.prepare_payload();
+            return res;
+        }
+        catch (const std::exception &e)
+        {
+            return server_error(e.what());
+        }
+    }
 
     // Make sure we can handle the method
     if (req.method() != http::verb::get &&
@@ -135,7 +265,7 @@ handle_request(
     // Request path must be absolute and not contain "..".
     if (req.target().empty() ||
         req.target()[0] != '/' ||
-        req.target().find("..") != beast::string_view::npos)
+        req.target().find("..") != boost::beast::string_view::npos)
         return bad_request("Illegal request-target");
 
     // Build the path to the requested file
@@ -144,12 +274,12 @@ handle_request(
         path.append("index.html");
 
     // Attempt to open the file
-    beast::error_code ec;
+    boost::beast::error_code ec;
     http::file_body::value_type body;
-    body.open(path.c_str(), beast::file_mode::scan, ec);
+    body.open(path.c_str(), boost::beast::file_mode::scan, ec);
 
     // Handle the case where the file doesn't exist
-    if (ec == beast::errc::no_such_file_or_directory)
+    if (ec == boost::system::errc::no_such_file_or_directory)
         return not_found(req.target());
 
     // Handle an unknown error
@@ -182,42 +312,24 @@ handle_request(
     return res;
 }
 
-https_session::https_session(
-    tcp::socket &&socket,
-    ssl::context &ctx,
-    boost::shared_ptr<shared_state> const &state)
-    : stream_(std::move(socket), ctx), ctx_(ctx), state_(state)
-{
-}
-
-void https_session::
-    fail(beast::error_code ec, char const *what)
-{
-    if (ec == net::ssl::error::stream_truncated)
-        return;
-
-    std::cerr << what << " | https_session | : " << ec.message() << "\n";
-}
-
-beast::ssl_stream<beast::tcp_stream> https_session::
-    release_stream()
-{
-    return std::move(stream_);
-}
-
-void https_session::
+void http_session::
     run()
 {
+    beast::get_lowest_layer(stream_).expires_after(std::chrono::seconds(30));
+
+    // Perform the SSL handshake
+    // Note, this is the buffered version of the handshake.
     net::dispatch(
         stream_.get_executor(),
         beast::bind_front_handler(
-            &https_session::on_run,
+            &http_session::on_run,
             shared_from_this()));
 }
 
-void https_session::
+void http_session::
     on_run()
 {
+    // Set the timeout.
     beast::get_lowest_layer(stream_).expires_after(
         std::chrono::seconds(30));
 
@@ -225,11 +337,11 @@ void https_session::
     stream_.async_handshake(
         ssl::stream_base::server,
         beast::bind_front_handler(
-            &https_session::on_handshake,
+            &http_session::on_handshake,
             shared_from_this()));
 }
 
-void https_session::
+void http_session::
     on_handshake(beast::error_code ec)
 {
     if (ec)
@@ -238,14 +350,13 @@ void https_session::
     do_read();
 }
 
-void https_session::
+void http_session::
     do_read()
 {
     parser_.emplace();
 
     parser_->body_limit(10000);
 
-    // Set the timeout.
     beast::get_lowest_layer(stream_).expires_after(std::chrono::seconds(30));
 
     http::async_read(
@@ -253,11 +364,11 @@ void https_session::
         buffer_,
         *parser_,
         beast::bind_front_handler(
-            &https_session::on_read,
+            &http_session::on_read,
             shared_from_this()));
 }
 
-void https_session::
+void http_session::
     on_read(
         beast::error_code ec,
         std::size_t bytes_transferred)
@@ -285,8 +396,13 @@ void https_session::
 
     send_response(handle_request(state_->doc_root(), std::move(parser_->release())));
 }
+beast::ssl_stream<beast::tcp_stream> http_session::
+    release_stream()
+{
+    return std::move(stream_);
+}
 
-void https_session::
+void http_session::
     send_response(http::message_generator &&msg)
 {
     bool keep_alive = msg.keep_alive();
@@ -296,12 +412,12 @@ void https_session::
         stream_,
         std::move(msg),
         beast::bind_front_handler(
-            &https_session::on_write,
+            &http_session::on_write,
             this->shared_from_this(),
             keep_alive));
 }
 
-void https_session::
+void http_session::
     on_write(
         bool keep_alive,
         beast::error_code ec,
@@ -319,24 +435,39 @@ void https_session::
         return do_close();
     }
 
+    // Read another request
     do_read();
 }
 
-void https_session::
+void http_session::
     do_close()
 {
+    // Set the timeout.
     beast::get_lowest_layer(stream_).expires_after(std::chrono::seconds(30));
 
     // Perform the SSL shutdown
     stream_.async_shutdown(
         beast::bind_front_handler(
-            &https_session::on_shutdown,
+            &http_session::on_shutdown,
             shared_from_this()));
 }
 
-void https_session::
+void http_session::
     on_shutdown(beast::error_code ec)
 {
     if (ec)
         return fail(ec, "shutdown");
+
+    // At this point the connection is closed gracefully
+}
+
+// Report a failure
+void http_session::
+    fail(beast::error_code ec, char const *what)
+{
+    // Don't report on canceled operations
+    if (ec == net::error::operation_aborted)
+        return;
+
+    std::cerr << what << ": " << ec.message() << "\n";
 }
