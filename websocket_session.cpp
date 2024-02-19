@@ -1,5 +1,10 @@
 #include "websocket_session.hpp"
 
+const std::string PLATFORM_ONBOARD = "onboard";
+const std::string PLATFORM_WEB = "frontend";
+const std::string PLATFORM_MOBILE = "mobile";
+const std::string PLATFORM_DOCK = "dock";
+
 websocket_session::
     websocket_session(
         beast::ssl_stream<beast::tcp_stream> &&stream,
@@ -12,7 +17,7 @@ websocket_session::
 {
     // Remove this session from the list of active sessions
     std::cout << "disconnect:" << connection_id << std::endl;
-    state_->disconnect(connection_id);
+    state_->disconnect(connection_id, user_id, platform);
 }
 
 void websocket_session::
@@ -34,7 +39,22 @@ void websocket_session::
         return fail(ec, "accept");
 
     connection_id = generate_random_string(16);
-    state_->connect(connection_id, this);
+    state_->connect(connection_id, user_id, platform, this);
+    std::vector<std::string> account_permission({account_id});
+
+    if (platform == PLATFORM_MOBILE)
+    {
+        state_->grantJoinPermissions(connection_id, account_permission);
+        state_->grantSendPermissions(connection_id, account_permission);
+    }
+    else if (platform == PLATFORM_ONBOARD || platform == PLATFORM_DOCK)
+    {
+        state_->grantSendPermissions(connection_id, account_permission);
+    }
+    else if (platform == PLATFORM_WEB)
+    {
+        state_->grantJoinPermissions(connection_id, account_permission);
+    }
 
     // Read a message
     ws_.async_read(

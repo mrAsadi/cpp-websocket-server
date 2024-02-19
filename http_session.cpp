@@ -101,19 +101,6 @@ http_session::handle_request(
     boost::beast::string_view doc_root,
     http::request<Body, http::basic_fields<Allocator>> &&req)
 {
-    auto const check_cors =
-        [&req]()
-    {
-        http::response<http::string_body> res{http::status::ok, req.version()};
-        res.set(http::field::server, "ir-websocket-server");
-        res.set(http::field::content_type, "application/json");
-        res.set(http::field::access_control_allow_origin, "*");                         // You might want to restrict this based on your requirements
-        res.set(http::field::access_control_allow_methods, "HEAD, GET, POST, OPTIONS"); // Adjust the allowed methods
-        res.set(http::field::access_control_allow_headers, "Authorization, Content-Type");
-        res.body().clear();
-        return res;
-    };
-
     auto const unauthorized_response =
         [&req](boost::beast::string_view why)
     {
@@ -163,26 +150,74 @@ http_session::handle_request(
         res.prepare_payload();
         return res;
     };
+
     if (req.method() == http::verb::options)
-        check_cors();
+    {
+        http::response<http::string_body> res{http::status::ok, req.version()};
+        res.set(http::field::server, "ir-websocket-server");
+        res.set(http::field::content_type, "application/json");
+        res.set(http::field::access_control_allow_origin, "*");                         // You might want to restrict this based on your requirements
+        res.set(http::field::access_control_allow_methods, "HEAD, GET, POST, OPTIONS"); // Adjust the allowed methods
+        res.set(http::field::access_control_allow_headers, "Authorization, Content-Type");
+        res.body().clear();
+        return res;
+    }
+    std::string userId;
+    std::string accountId;
+    std::string secret;
+    std::string platform;
+    try
+    {
+        for (const auto &header : req.base())
+        {
+            if (header.name_string() == "userId")
+            {
+                userId = header.value();
+            }
+            if (header.name_string() == "accountId")
+            {
+                accountId = header.value();
+            }
+            if (header.name_string() == "platform")
+            {
+                platform = header.value();
+            }
+            if (header.name_string() == "secret")
+            {
+                secret = header.value();
+            }
+        }
+        if (secret.empty())
+            return bad_request("secret not provided");
+
+        if (userId.empty())
+            return bad_request("userId not provided");
+
+        if (accountId.empty())
+            return bad_request("accountId not provided");
+
+        if (platform.empty())
+            return bad_request("platform not provided");
+
+        if (secret != secret_key)
+            return unauthorized_response("invalid secret");
+    }
+    catch (const std::exception &e)
+    {
+        return unauthorized_response(e.what());
+    }
 
     if (req.target() == "/api/ws" &&
         req.method() == http::verb::get)
     {
-
-        // json::object claims{
-        //     {"sub", "user123"},
-        //     {"iss", "your_issuer"},
-        //     {"aud", "your_audience"},
-        //     {"exp", std::time(nullptr) + 3600} // Token expiration time
-        // };
-
         const auto token = jwt::create<jwt::traits::boost_json>()
-                               .set_issuer("auth0")
-                               .set_audience("aud0")
+                               .set_type("JWT")
+                               .set_issuer(userId)
+                               .set_audience(accountId)
+                               .set_payload_claim("platform",jwt::basic_claim<jwt::traits::boost_json>(jwt::traits::boost_json::string_type(platform)))
                                .set_issued_at(std::chrono::system_clock::now())
                                .set_expires_at(std::chrono::system_clock::now() + std::chrono::seconds{3600})
-                               .sign(jwt::algorithm::hs256{"secret"});
+                               .sign(jwt::algorithm::hs256{state_->SHARED_JWT_SECRET_KEY});
 
         http::response<http::string_body> res{http::status::ok, req.version()};
         res.set(http::field::server, BOOST_BEAST_VERSION_STRING);
@@ -204,10 +239,11 @@ http_session::handle_request(
     }
     try
     {
-        const auto decoded_token = jwt::decode<jwt::traits::boost_json>(bearerToken);
-        const auto verify = jwt::verify<jwt::traits::boost_json>().allow_algorithm(jwt::algorithm::hs256{"secret"}).with_issuer("auth0").with_audience("aud0");
-        verify.verify(decoded_token);
-        std::cout << "authorized!" << '\n';
+        const auto decoded_jwt = jwt::decode<jwt::traits::boost_json>(bearerToken);
+        const auto plt = decoded_jwt.get_payload_claim("platform").as_string();
+	    const auto platform_ = jwt::basic_claim<jwt::traits::boost_json>(jwt::traits::boost_json::string_type(plt));
+        const auto verify = jwt::verify<jwt::traits::boost_json>().with_type("JWT").allow_algorithm(jwt::algorithm::hs256{state_->SHARED_JWT_SECRET_KEY}).with_issuer(decoded_jwt.get_issuer()).with_audience(decoded_jwt.get_audience()).with_claim("platform",platform_);
+        verify.verify(decoded_jwt);
     }
     catch (const std::exception &e)
     {

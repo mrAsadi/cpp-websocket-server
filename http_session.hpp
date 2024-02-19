@@ -18,6 +18,7 @@ class http_session : public boost::enable_shared_from_this<http_session>
     http::request<http::string_body> req_;
     void fail(beast::error_code ec, char const *what);
     boost::optional<http::request_parser<http::string_body>> parser_;
+    const std::string secret_key = "the-secret-key";
 
 public:
     http_session(

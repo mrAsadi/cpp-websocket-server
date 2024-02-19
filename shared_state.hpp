@@ -15,6 +15,7 @@ class shared_state
     std::string doc_root_;
     std::mutex mutex_;
     std::unordered_map<std::string, websocket_session*> sessions_;
+    std::unordered_map<std::string, std::string> userConnections_;
     std::unordered_map<std::string, std::vector<std::string>> groups_;
     std::unordered_map<std::string, std::string> connectionToGroup_;
     std::unordered_map<std::string, std::vector<std::string>> sendPermissions_;
@@ -29,9 +30,10 @@ public:
     {
         return doc_root_;
     }
+    const std::string SHARED_JWT_SECRET_KEY{"this-is-secret-key"};
 
-    void connect(const std::string &connection_id,websocket_session* session);
-    void disconnect(const std::string &connection_id);
+    void connect(const std::string &connection_id,const std::string &user_id,const std::string &platform,websocket_session* session);
+    void disconnect(const std::string &connection_id,const std::string &user_id,const std::string &platform);
     void send(const std::string &connection_id,const std::string &message);
     void broadcast(const std::string &message);
     websocket_session* get(const std::string &connection_id);
